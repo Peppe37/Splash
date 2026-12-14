@@ -86,6 +86,106 @@ public enum WallpaperStore {
         return (spaces.filter { ($0["Default"] as? [String: Any]).map { isPicture($0, at: imagePath) } ?? false }.count, spaces.count)
     }
 
+    // MARK: - Choosing a moving wallpaper (an Aerial)
+
+    static let aerialProvider = "com.apple.wallpaper.choice.aerials"
+
+    /// The block that holds the choice (`Content.Choices`) of an entry, whichever way it is nested.
+    private static func choiceBlock(of entry: [String: Any]) -> [String: Any]? {
+        for key in ["Linked", "Desktop"] {
+            if let block = entry[key] as? [String: Any], provider(of: block) != nil { return block }
+        }
+        return nil
+    }
+
+    private static func provider(of block: [String: Any]) -> String? {
+        ((block["Content"] as? [String: Any])?["Choices"] as? [[String: Any]])?.first?["Provider"] as? String
+    }
+
+    /// An entry that already holds an Aerial, to copy the shape from. macOS always has one: the system default.
+    static func aerialTemplate(in root: [String: Any]) -> [String: Any]? {
+        var candidates: [[String: Any]] = []
+        if let entry = root["SystemDefault"] as? [String: Any] { candidates.append(entry) }
+        candidates += (root["Displays"] as? [String: Any])?.values.compactMap { $0 as? [String: Any] } ?? []
+        for case let space as [String: Any] in (root["Spaces"] as? [String: Any])?.values.map({ $0 }) ?? [] {
+            if let entry = space["Default"] as? [String: Any] { candidates.append(entry) }
+            candidates += (space["Displays"] as? [String: Any])?.values.compactMap { $0 as? [String: Any] } ?? []
+        }
+        for entry in candidates {
+            if let block = choiceBlock(of: entry), provider(of: block) == aerialProvider { return block }
+        }
+        // After the desktop was set to a picture no desktop may hold an Aerial any more, but the screen saver still does: the same shape.
+        for entry in candidates {
+            if let block = entry["Idle"] as? [String: Any], provider(of: block) == aerialProvider { return block }
+        }
+        return nil
+    }
+
+    /// Makes a moving wallpaper (by its asset id) the desktop wallpaper of every Space and display. The shape of the choice is copied
+    /// from an Aerial macOS already stored, with only the asset id changed. The screen saver of each entry is left as it was.
+    public static func choosing(aerial assetID: String, in root: [String: Any], now: Date = Date()) -> (root: [String: Any], spaces: Int)? {
+        guard var spaces = root["Spaces"] as? [String: Any], let template = aerialTemplate(in: root),
+              var content = template["Content"] as? [String: Any], var choices = content["Choices"] as? [[String: Any]], !choices.isEmpty,
+              let configuration = try? PropertyListSerialization.data(fromPropertyList: ["assetID": assetID], format: .binary, options: 0)
+        else { return nil }
+
+        choices[0]["Provider"] = aerialProvider
+        choices[0]["Files"] = [Any]()
+        choices[0]["Configuration"] = configuration
+        content["Choices"] = choices
+        var block = template
+        block["Content"] = content
+        block["LastSet"] = now
+        block["LastUse"] = now
+
+        func entry(replacing old: [String: Any]) -> [String: Any] {
+            switch old["Type"] as? String {
+            case "linked":
+                // Desktop and screen saver were one choice: the desktop changes, the screen saver keeps what it had.
+                return ["Type": "individual", "Desktop": block, "Idle": old["Linked"] ?? block]
+            case "individual":
+                var result = old
+                result["Desktop"] = block
+                return result
+            default:
+                return ["Type": "individual", "Desktop": block, "Idle": block]
+            }
+        }
+        func displays(_ existing: [String: Any]) -> [String: Any] {
+            var result = existing
+            for (key, value) in existing { if let old = value as? [String: Any] { result[key] = entry(replacing: old) } }
+            return result
+        }
+
+        var changed = 0
+        for (key, value) in spaces {
+            guard var space = value as? [String: Any] else { continue }
+            if let old = space["Default"] as? [String: Any] { space["Default"] = entry(replacing: old) }
+            if let existing = space["Displays"] as? [String: Any] { space["Displays"] = displays(existing) }
+            spaces[key] = space
+            changed += 1
+        }
+        var result = root
+        result["Spaces"] = spaces
+        if let existing = root["Displays"] as? [String: Any] { result["Displays"] = displays(existing) }
+        return (result, changed)
+    }
+
+    /// The asset id an entry's desktop shows, if it is an Aerial.
+    static func aerialID(of entry: [String: Any]) -> String? {
+        let desktop = (entry["Desktop"] as? [String: Any]) ?? (entry["Linked"] as? [String: Any])
+        guard let choice = ((desktop?["Content"] as? [String: Any])?["Choices"] as? [[String: Any]])?.first,
+              choice["Provider"] as? String == aerialProvider, let data = choice["Configuration"] as? Data,
+              let configuration = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any] else { return nil }
+        return configuration["assetID"] as? String
+    }
+
+    /// How many Spaces in `root` have this moving wallpaper on the desktop.
+    public static func spacesShowing(aerial assetID: String, in root: [String: Any]) -> (showing: Int, total: Int) {
+        let spaces = (root["Spaces"] as? [String: Any])?.values.compactMap { $0 as? [String: Any] } ?? []
+        return (spaces.filter { ($0["Default"] as? [String: Any]).flatMap(aerialID(of:)) == assetID }.count, spaces.count)
+    }
+
     // MARK: - Reading, writing, restarting
 
     static func readIndex() -> [String: Any]? {
@@ -126,6 +226,27 @@ public enum WallpaperStore {
         try? await Task.sleep(nanoseconds: 1_200_000_000)
         if let root = readIndex() {
             let state = spacesShowing(imageURL.path, in: root)
+            if state.showing < state.total {
+                try? data.write(to: indexURL, options: .atomic)
+                restartAgent()
+            }
+        }
+        return .spread(spaces: result.spaces)
+    }
+
+    /// Makes a moving wallpaper that is already in the Aerials list the wallpaper of every Space.
+    public static func chooseAerial(_ assetID: String, in paths: AppPaths) async -> Outcome {
+        guard FileManager.default.fileExists(atPath: indexURL.path), let root = readIndex() else { return .unsupported }
+        backUpOnce(in: paths)
+        guard let result = choosing(aerial: assetID, in: root),
+              let data = try? PropertyListSerialization.data(fromPropertyList: result.root, format: .binary, options: 0),
+              (try? data.write(to: indexURL, options: .atomic)) != nil else { return .unsupported }
+        restartAgent()
+
+        // The agent may write its own state while it stops: check the file still says what we wrote, and write it again if not.
+        try? await Task.sleep(nanoseconds: 1_500_000_000)
+        if let current = readIndex() {
+            let state = spacesShowing(aerial: assetID, in: current)
             if state.showing < state.total {
                 try? data.write(to: indexURL, options: .atomic)
                 restartAgent()

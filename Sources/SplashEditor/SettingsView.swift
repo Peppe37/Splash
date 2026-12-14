@@ -54,6 +54,11 @@ struct DesktopSettingsView: View {
                 Text("macOS keeps a wallpaper for each Space, and an app can only set the one on screen. With this on, Splash copies the picture to all of them by editing macOS's wallpaper settings file (~/Library/Application Support/com.apple.wallpaper), after saving the original. Switch it off if you prefer Splash to leave that file alone: only the Space on screen is set then.")
                     .font(.caption).foregroundStyle(.secondary)
             }
+            Section("Loops") {
+                Toggle("Add loops to System Settings → Wallpaper", isOn: $settings.loopAsSystemWallpaper)
+                Text("A recorded loop becomes a wallpaper of macOS itself, in a collection called Splash next to Apple's. macOS plays it on every Space and display, and nothing of Splash keeps running. It is added to the list of moving wallpapers in ~/Library/Application Support/com.apple.wallpaper/aerials (only Splash's own entries, after saving the original list). Switch it off to have Splash play the loop with its own small process instead.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Section("Your own wallpaper") {
                 Text(DesktopImage.hasRememberedWallpaper(in: paths) ? "Splash has saved your previous wallpaper settings and can put them back: Put back my previous wallpaper, in the … menu of a scene."
                                                                       : "Nothing is saved yet. Splash saves your wallpaper settings before it changes them for the first time.")

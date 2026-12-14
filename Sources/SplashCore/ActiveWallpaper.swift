@@ -9,12 +9,15 @@ public struct ActiveWallpaper: Codable, Equatable, Sendable {
     /// A picture of the scene, set as the real macOS wallpaper under the moving one. It shows in Mission Control, while Spaces slide,
     /// and on a display that has just been connected, before the runner's window is there.
     public var stillPath: String?
+    /// The loop is a wallpaper of macOS itself (in System Settings → Wallpaper): no runner is needed to play it.
+    public var system: Bool?
 
-    public init(sceneDirectory: String, tier: ApplyTier, mediaPath: String? = nil, stillPath: String? = nil) {
+    public init(sceneDirectory: String, tier: ApplyTier, mediaPath: String? = nil, stillPath: String? = nil, system: Bool? = nil) {
         self.sceneDirectory = sceneDirectory
         self.tier = tier
         self.mediaPath = mediaPath
         self.stillPath = stillPath
+        self.system = system
     }
 
     public static func load(from paths: AppPaths) -> ActiveWallpaper? {

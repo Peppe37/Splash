@@ -21,6 +21,7 @@ Usage:
   splash ask <scene-folder> "<request>" [--agent claude|codex|opencode] [--model <name>] [--effort <level>] [--attach <file>]...
                                              Ask an AI agent CLI (your own login, no API key) to change the scene; saves a version first
   splash desktop set <image>                 Set a picture as the wallpaper of every Space (saves your wallpaper settings first)
+  splash desktop loop <scene-folder>         Record the scene's loop and add it to System Settings → Wallpaper as a wallpaper of macOS
   splash desktop restore                     Put your previous wallpaper settings back
   splash doctor                              Check this Mac's power and system state
   splash version
@@ -220,6 +221,25 @@ func runDesktop(_ arguments: [String]) -> Never {
             switch try await DesktopImage.applyEverywhere(image, in: paths) {
             case .spread(let spaces): print("Set on \(spaces) Spaces. Your previous settings are saved: splash desktop restore puts them back.")
             case .unsupported: print("Set on the Space on screen only (macOS's settings file was not changed).")
+            }
+        }
+    case "loop":
+        guard arguments.count >= 2 else { fail("Usage: splash desktop loop <scene-folder>") }
+        let scene = loadSceneOrFail(arguments[1])
+        guard scene.manifest.loopSeconds != nil else { fail("\(scene.manifest.name) has no loopSeconds, so it cannot be recorded.") }
+        runWithApplication {
+            let output = paths.baked.appendingPathComponent("\(scene.manifest.id).mov")
+            let options = BakeOptions.forMainScreen(fps: min(scene.manifest.fps, 30))
+            print("Recording one loop...")
+            try await Baker.bake(scene: scene, values: ParamStore.load(for: scene), options: options, to: output)
+            let renderer = OffscreenRenderer(scene: scene, values: ParamStore.load(for: scene), size: CGSize(width: 640, height: 400))
+            try await renderer.load()
+            let thumbnail = paths.stills.appendingPathComponent("\(scene.manifest.id)-loop.png")
+            try OffscreenRenderer.writePNG(try await renderer.image(at: scene.manifest.stillTime), to: thumbnail)
+            renderer.close()
+            switch try await SystemLoop.apply(video: output, thumbnail: thumbnail, sceneID: scene.manifest.id, name: scene.manifest.name, in: paths) {
+            case .spread(let spaces): print("\(scene.manifest.name) is now a wallpaper of macOS on \(spaces) Spaces. Find it in System Settings → Wallpaper → Splash.")
+            case .unsupported: print("Added to System Settings → Wallpaper → Splash, but not chosen: macOS's settings file has a layout Splash does not know. Pick it there.")
             }
         }
     case "restore":

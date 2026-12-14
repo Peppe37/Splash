@@ -65,7 +65,9 @@ final class AppModel {
         // For development and screenshots: open on a given scene.
         if let id = ProcessInfo.processInfo.environment["SPLASH_SELECT"], scenes.contains(where: { $0.manifest.id == id }) { select(id) }
         applied = ActiveWallpaper.load(from: paths)
-        if runner.runningPID() == nil, applied?.tier == .live || applied?.tier == .baked { applied = nil }
+        // A live scene or a loop played by the runner is not on the desktop any more if the runner is gone. A loop that is a wallpaper of
+        // macOS itself needs no runner.
+        if runner.runningPID() == nil, applied?.tier == .live || applied?.tier == .baked, applied?.system != true { applied = nil }
     }
 
     var selected: WallpaperScene? {
@@ -136,6 +138,8 @@ final class AppModel {
         run("Could not delete the scene") {
             if self.applied?.sceneDirectory == scene.directory.path { self.stopWallpaper() }
             try self.library.delete(scene)
+            // Its loop, if it was added to System Settings, goes too.
+            SystemLoop.remove(sceneID: scene.manifest.id)
             self.chats[scene.manifest.id] = nil
             self.refresh()
         }
@@ -254,6 +258,22 @@ final class AppModel {
                     try await Baker.bake(scene: scene, values: values, options: options, to: output) { fraction in
                         self.applyState = .working("Recording one loop…", progress: fraction)
                     }
+                    // Best way: macOS plays the loop itself, as a wallpaper in System Settings. No process of Splash, every Space.
+                    if DesktopSettings.load().loopAsSystemWallpaper {
+                        let picture = try await self.makeStill(of: scene, values: values, setOnDesktop: false)
+                        self.applyState = .working("Adding it to System Settings…", progress: nil)
+                        do {
+                            let outcome = try await SystemLoop.apply(video: output, thumbnail: picture, sceneID: scene.manifest.id,
+                                                                     name: scene.manifest.name, in: self.paths)
+                            self.stillOutcome = outcome
+                            try self.hand(over: ActiveWallpaper(sceneDirectory: scene.directory.path, tier: .baked, mediaPath: output.path,
+                                                                stillPath: picture.path, system: true))
+                            self.banner = Banner(text: "\(scene.manifest.name) is now a wallpaper of macOS\(self.systemNote). Find it in System Settings → Wallpaper → Splash. Nothing of Splash keeps running.", isError: false)
+                            return
+                        } catch is AerialLibrary.InstallError {
+                            // This Mac does not keep its moving wallpapers where Splash looks: play the loop with the runner instead.
+                        }
+                    }
                     let still = try await self.makeStill(of: scene, values: values)
                     try self.hand(over: ActiveWallpaper(sceneDirectory: scene.directory.path, tier: .baked, mediaPath: output.path, stillPath: still.path))
                     self.banner = Banner(text: "\(scene.manifest.name) is playing as a video loop\(self.spacesNote). You can close Splash.", isError: false)
@@ -279,7 +299,7 @@ final class AppModel {
 
     /// Draws one picture of the scene at full quality, saves it, and sets it as the real macOS wallpaper on every display.
     /// For a still scene this is the whole job. For a moving one it is the picture under the motion.
-    private func makeStill(of scene: WallpaperScene, values: [String: JSONValue]) async throws -> URL {
+    private func makeStill(of scene: WallpaperScene, values: [String: JSONValue], setOnDesktop: Bool = true) async throws -> URL {
         let options = BakeOptions.forMainScreen()
         let renderer = OffscreenRenderer(scene: scene, values: values, size: CGSize(width: options.width, height: options.height))
         defer { renderer.close() }
@@ -289,14 +309,24 @@ final class AppModel {
         // A new file name each time, or macOS may keep showing the old picture.
         let file = paths.stills.appendingPathComponent("\(scene.manifest.id)-\(Int(Date().timeIntervalSince1970)).png")
         try OffscreenRenderer.writePNG(image, to: file)
-        let outcome = try await DesktopImage.applyEverywhere(file, in: paths)
-        stillOutcome = outcome
+        if setOnDesktop {
+            let outcome = try await DesktopImage.applyEverywhere(file, in: paths)
+            stillOutcome = outcome
+        }
         // Older pictures of this scene are not needed any more.
         for old in (try? FileManager.default.contentsOfDirectory(at: paths.stills, includingPropertiesForKeys: nil)) ?? []
         where old != file && old.lastPathComponent.hasPrefix(scene.manifest.id + "-") {
             try? FileManager.default.removeItem(at: old)
         }
         return file
+    }
+
+    /// Says where a loop that is a wallpaper of macOS was set.
+    private var systemNote: String {
+        switch stillOutcome {
+        case .spread(let spaces)?: return ", on all \(spaces) Spaces"
+        default: return ", on this Space only (macOS's wallpaper settings had a layout Splash does not know: pick it in System Settings)"
+        }
     }
 
     /// Says where the picture under the wallpaper was set: every Space, or only the one on screen.
@@ -317,6 +347,9 @@ final class AppModel {
         switch wallpaper.tier {
         case .static:
             if runner.runningPID() != nil { RunnerMessage.post(RunnerMessage.reload) }
+        case .baked where wallpaper.system == true:
+            // macOS plays it: the runner is not needed any more.
+            if runner.runningPID() != nil { runner.stop() }
         case .baked, .live:
             guard runner.startOrReload() else {
                 throw RunnerError.notFound
